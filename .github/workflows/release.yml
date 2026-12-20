@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to create (e.g. v0.1.0). Leave empty to use the Cargo.toml version."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve app metadata
+        id: app
+        run: |
+          set -euo pipefail
+          METADATA="$(cargo metadata --no-deps --format-version 1)"
+          echo "name=$(jq -r '.packages[0].name' <<< "$METADATA")" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r '.packages[0].version' <<< "$METADATA")" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          PKG_VERSION: ${{ steps.app.outputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-}"
+          if [ -z "$VERSION" ]; then
+            VERSION="v${PKG_VERSION}"
+          fi
+          case "$VERSION" in
+            v*) ;;
+            *) VERSION="v$VERSION" ;;
+          esac
+          if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid version tag '$VERSION' (expected e.g. v0.1.0)."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "$VERSION")"
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $VERSION already exists and does not point to this commit."
+              exit 1
+            fi
+          fi
+          echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Package app bundle
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          APP: ${{ steps.app.outputs.name }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          bash scripts/package-macos.sh "dist/${APP}.app" "$TAG"
+
+          ARCHIVE="${APP}-${TAG}-macos-$(uname -m).zip"
+          ditto -c -k --keepParent "dist/${APP}.app" "dist/$ARCHIVE"
+          (cd dist && shasum -a 256 "$ARCHIVE" > checksums.txt)
+
+      - name: Create tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists at this commit; skipping."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          APP: ${{ steps.app.outputs.name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip dist/checksums.txt --clobber
+          else
+            gh release create "$TAG" dist/*.zip dist/checksums.txt \
+              --title "$TAG" \
+              --generate-notes
+          fi
